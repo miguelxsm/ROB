@@ -2,243 +2,331 @@ import math
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
-from rclpy.clock import Clock
-from geometry_msgs.msg import TwistStamped
+from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 
 
-class MoveTurnKeepForward(Node):
+class Bug2(Node):
+    """
+    Classic Bug2 algorithm.
+
+    States:
+      MOVE_TO_TARGET  – align to goal, then move straight toward it
+      TURN_LEFT       – rotate CCW in place until the path ahead is clear
+                        AND the wall is confirmed on the right side
+      FOLLOW_WALL     – keep the wall on the RIGHT while circumnavigating
+      STOP            – goal reached, publish zero velocity
+    """
+
+    # ── tuneable parameters ───────────────────────────────────────────────────
+    LINEAR_SPEED    = 0.12   # m/s  – forward speed (slower = more stable)
+    ANGULAR_SPEED   = 0.35   # rad/s – turning speed
+
+    TARGET_X = 1.0
+    TARGET_Y = 1.0
+
+    ARRIVAL_DIST    = 0.25   # m   – goal reached threshold
+    # Single obstacle distance used everywhere so behaviour is consistent
+    OBSTACLE_DIST   = 0.2   # m   – obstacle/wall detection threshold
+    # Desired following distance is LESS than detection threshold
+    # so the robot stays close without triggering the "too far" band
+    WALL_DIST       = 0.1   # m   – desired wall separation (< OBSTACLE_DIST)
+    M_LINE_TOL      = 0.12   # m   – perpendicular tolerance to m-line
+    MIN_WALL_TRAVEL = 1.0    # m   – min travel before leave check (increased)
+    MIN_TURN_DEG    = 45.0   # °   – min rotation before accepting wall-on-right
+
     def __init__(self):
         super().__init__('move_turn_node')
 
-        qos_profile_r = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, depth=10)
-        qos_profile_b = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, depth=10)
+        qos_r = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,    depth=10)
+        qos_b = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, depth=10)
 
-        self.publisher = self.create_publisher(TwistStamped, '/cmd_vel', qos_profile_r)
-        self.subscription = self.create_subscription(Odometry, '/odom', self.odom_callback, qos_profile_b)
-        self.scan_subscription = self.create_subscription(
-            LaserScan, '/scan', self.scan_callback, qos_profile_b
-        )
+        self.pub_vel  = self.create_publisher(Twist, '/cmd_vel', qos_r)
+        self.sub_odom = self.create_subscription(Odometry,  '/odom', self._odom_cb, qos_b)
+        self.sub_scan = self.create_subscription(LaserScan, '/scan', self._scan_cb, qos_b)
 
-        # Movement & Rotation Parameters
-        self.linear_speed = 0.15
-        self.angular_speed = 0.5
-        self.target_x = 1.0
-        self.target_y = 1.0
+        self.scan: LaserScan | None = None
 
-        # Bug2 state machine
+        # robot pose (updated each odom tick)
+        self.x   = 0.0
+        self.y   = 0.0
+        self.yaw = 0.0
+
+        # m-line start point (set on first odom)
+        self.start_x: float | None = None
+        self.start_y: float | None = None
+
+        # state machine
         self.state = 'MOVE_TO_TARGET'
 
-        # Point A (start) and tracking
-        self.start_x = None
-        self.start_y = None
+        # hit-point saved when obstacle first detected
+        self.hit_x:    float | None = None
+        self.hit_y:    float | None = None
+        self.hit_dist: float | None = None
 
-        # LaserScan and obstacle detection
-        self.scan_data = None
-        self.obstacle_threshold = 0.4
-        self.m_line_tolerance = 0.1
+        # TURN_LEFT bookkeeping
+        self.prev_yaw    = 0.0
+        self.turned_deg  = 0.0   # degrees accumulated in TURN_LEFT
 
-        # Bug2: distance to goal when we hit the obstacle (for leave condition)
-        self.hit_point_distance = None
+        # FOLLOW_WALL bookkeeping
+        self.wall_travel = 0.0   # metres since entering FOLLOW_WALL
 
-        # Rotation tracking (for turn-left phase)
-        self.initial_yaw = None
-        self.previous_yaw = 0.0
-        self.accumulated_angle = 0.0
+        self.get_logger().info(
+            f'Bug2 ready.  Goal = ({self.TARGET_X}, {self.TARGET_Y})'
+        )
 
-    def euler_from_quaternion(self, q):
-        """Converts quaternion to Euler yaw angle."""
-        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
-        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-        return math.atan2(siny_cosp, cosy_cosp)
+    # ─────────────────────────────────────────────────────────────────────────
+    # Callbacks
+    # ─────────────────────────────────────────────────────────────────────────
 
-    def scan_callback(self, msg):
-        self.scan_data = msg
+    def _scan_cb(self, msg: LaserScan):
+        self.scan = msg
 
-    def get_min_range_in_sector(self, angle_min_rad, angle_max_rad):
-        """Return minimum range in a sector (angles in robot frame: 0=front, positive=left)."""
-        if self.scan_data is None:
-            return float('inf')
-        ranges = list(self.scan_data.ranges)
-        angle_min_scan = self.scan_data.angle_min
-        angle_increment = self.scan_data.angle_increment
-        inf = float('inf')
-        min_range = inf
-        for i, r in enumerate(ranges):
-            if r != r or r < 0:  # NaN or negative
+    def _odom_cb(self, msg: Odometry):
+        prev_x, prev_y = self.x, self.y
+
+        self.x   = msg.pose.pose.position.x
+        self.y   = msg.pose.pose.position.y
+        q        = msg.pose.pose.orientation
+        siny     = 2.0 * (q.w * q.z + q.x * q.y)
+        cosy     = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        self.yaw = math.atan2(siny, cosy)
+
+        # initialise start point
+        if self.start_x is None:
+            self.start_x  = self.x
+            self.start_y  = self.y
+            self.prev_yaw = self.yaw
+            self.get_logger().info(
+                f'Start A=({self.x:.2f},{self.y:.2f})  Goal B=({self.TARGET_X},{self.TARGET_Y})'
+            )
+
+        if self.scan is None:
+            return   # wait for first scan
+
+        step = math.hypot(self.x - prev_x, self.y - prev_y)
+        self._run(step)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # LiDAR helpers  (all angles: 0° = front, +° = left, −° = right)
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _min_range(self, centre_deg: float, half_width_deg: float = 15.0) -> float:
+        """Minimum valid range in a cone. Returns large number if nothing there."""
+        s   = self.scan
+        c   = math.radians(centre_deg)
+        hw  = math.radians(half_width_deg)
+        best = 99.0
+        for i, r in enumerate(s.ranges):
+            if math.isnan(r) or r < s.range_min or r > s.range_max:
                 continue
-            angle = angle_min_scan + i * angle_increment
-            # Normalize to [-pi, pi] to match robot frame
-            while angle > math.pi:
-                angle -= 2 * math.pi
-            while angle < -math.pi:
-                angle += 2 * math.pi
-            if angle_min_rad <= angle <= angle_max_rad:
-                if r < min_range:
-                    min_range = r
-        return min_range if min_range != inf else 10.0
+            a = s.angle_min + i * s.angle_increment
+            a = math.atan2(math.sin(a), math.cos(a))   # normalise to ±π
+            if abs(math.atan2(math.sin(a - c), math.cos(a - c))) <= hw:
+                best = min(best, r)
+        return best
 
-    def obstacle_ahead(self):
-        """True if obstacle in front sector."""
-        # Front: roughly -35 to +35 degrees
-        d = self.get_min_range_in_sector(-0.35, 0.35)
-        return d < self.obstacle_threshold
+    def _front(self)       -> float: return self._min_range(   0.0, 25.0)  # ±25° front cone
+    def _front_right(self) -> float: return self._min_range( -45.0, 15.0)  # ±15° at -45°
+    def _right(self)       -> float: return self._min_range( -90.0, 20.0)  # ±20° at -90°
 
-    def obstacle_on_right(self):
-        """True if obstacle in right sector (or front-right)."""
-        # Right: -90° ± ~40°; front-right: -35° to -90°
-        right = self.get_min_range_in_sector(-1.57 - 0.4, -1.57 + 0.4)
-        front_right = self.get_min_range_in_sector(-0.9, -0.35)
-        return right < self.obstacle_threshold or front_right < self.obstacle_threshold
+    def _obstacle_ahead(self) -> bool:
+        return self._front() < self.OBSTACLE_DIST
 
-    def obstacle_on_left(self):
-        """True if obstacle in left sector (or front-left)."""
-        left = self.get_min_range_in_sector(1.57 - 0.4, 1.57 + 0.4)
-        front_left = self.get_min_range_in_sector(0.35, 0.9)
-        return left < self.obstacle_threshold or front_left < self.obstacle_threshold
+    def _wall_on_right(self) -> bool:
+        return (self._right()       < self.OBSTACLE_DIST or
+                self._front_right() < self.OBSTACLE_DIST)
 
-    def distance_to_goal(self, x, y):
-        """Distance from (x, y) to target B."""
-        return math.hypot(self.target_x - x, self.target_y - y)
+    # ─────────────────────────────────────────────────────────────────────────
+    # Geometry helpers
+    # ─────────────────────────────────────────────────────────────────────────
 
-    def distance_to_m_line(self, x, y):
-        """Signed distance from (x, y) to the line from A to B (m-line)."""
-        if self.start_x is None or self.start_y is None:
-            return 0.0
+    def _dist_goal(self) -> float:
+        return math.hypot(self.TARGET_X - self.x, self.TARGET_Y - self.y)
+
+    def _on_m_line(self) -> bool:
+        """True when the robot is within M_LINE_TOL of the A→B line segment."""
+        if self.start_x is None:
+            return False
         ax, ay = self.start_x, self.start_y
-        bx, by = self.target_x, self.target_y
-        # Vector A->B
-        dx = bx - ax
-        dy = by - ay
-        # Vector A->point
-        px = x - ax
-        py = y - ay
-        # Cross product (z) = dx*py - dy*px; length of (dx,dy) = L
+        dx, dy = self.TARGET_X - ax, self.TARGET_Y - ay
         L = math.hypot(dx, dy)
-        if L < 1e-9:
-            return math.hypot(px, py)
-        return (dx * py - dy * px) / L
+        if L < 1e-6:
+            return False
+        perp = abs(dx * (self.y - ay) - dy * (self.x - ax)) / L
+        return perp < self.M_LINE_TOL
 
-    def is_on_m_line(self, x, y, tolerance=None):
-        """True if (x, y) is within tolerance of the m-line."""
-        if tolerance is None:
-            tolerance = self.m_line_tolerance
-        return abs(self.distance_to_m_line(x, y)) <= tolerance
+    def _heading_err(self) -> float:
+        """Signed shortest angle from current yaw to the goal direction."""
+        desired = math.atan2(self.TARGET_Y - self.y, self.TARGET_X - self.x)
+        diff = desired - self.yaw
+        return math.atan2(math.sin(diff), math.cos(diff))
 
-    def get_angle_to_turn(self, current_x, current_y, current_yaw, target_x, target_y):
-        """
-        Shortest angle to face target. Positive = turn left, Negative = turn right.
-        """
-        target_yaw = math.atan2(target_y - current_y, target_x - current_x)
-        angle_diff = target_yaw - current_yaw
-        return math.atan2(math.sin(angle_diff), math.cos(angle_diff))
+    # ─────────────────────────────────────────────────────────────────────────
+    # Publish helper
+    # ─────────────────────────────────────────────────────────────────────────
 
-    def odom_callback(self, msg):
-        move_msg = TwistStamped()
-        move_msg.header.stamp = Clock().now().to_msg()
-        move_msg.header.frame_id = ''
-        move_msg.twist.linear.x = 0.0
-        move_msg.twist.linear.y = 0.0
-        move_msg.twist.linear.z = 0.0
-        move_msg.twist.angular.x = 0.0
-        move_msg.twist.angular.y = 0.0
-        move_msg.twist.angular.z = 0.0
+    def _cmd(self, v: float, w: float):
+        msg = Twist()
+        msg.linear.x  = float(v)
+        msg.angular.z = float(w)
+        self.pub_vel.publish(msg)
 
-        current_x = msg.pose.pose.position.x
-        current_y = msg.pose.pose.position.y
-        current_yaw = self.euler_from_quaternion(msg.pose.pose.orientation)
+    # ─────────────────────────────────────────────────────────────────────────
+    # State machine
+    # ─────────────────────────────────────────────────────────────────────────
 
-        # Initialize point A on first odom
-        if self.start_x is None and self.start_y is None:
-            self.start_x = current_x
-            self.start_y = current_y
+    def _run(self, step: float):
 
-        goal_dist = self.distance_to_goal(current_x, current_y)
-        arrival_threshold = 0.15
-
+        # ── STOP ─────────────────────────────────────────────────────────────
         if self.state == 'STOP':
-            self.publisher.publish(move_msg)
+            self._cmd(0.0, 0.0)
             return
 
+        # ── MOVE_TO_TARGET ────────────────────────────────────────────────────
         if self.state == 'MOVE_TO_TARGET':
-            if goal_dist < arrival_threshold:
+            # Goal reached?
+            if self._dist_goal() < self.ARRIVAL_DIST:
+                self._cmd(0.0, 0.0)
                 self.state = 'STOP'
-                self.get_logger().info('Goal reached.')
-                self.publisher.publish(move_msg)
+                self.get_logger().info(
+                    f'Goal reached!  pos=({self.x:.2f},{self.y:.2f})'
+                )
                 return
-            if self.obstacle_ahead():
+
+            err = self._heading_err()
+
+            # Phase 1: rotate in place until facing the goal
+            if abs(err) > 0.10:          # ~6°
+                w = self.ANGULAR_SPEED if err > 0 else -self.ANGULAR_SPEED
+                self._cmd(0.0, w)
+                return
+
+            # Phase 2: moving forward – check obstacle
+            if self._obstacle_ahead():
+                self.hit_x    = self.x
+                self.hit_y    = self.y
+                self.hit_dist = self._dist_goal()
+                self.prev_yaw    = self.yaw
+                self.turned_deg  = 0.0
                 self.state = 'TURN_LEFT'
-                self.initial_yaw = current_yaw
-                self.get_logger().info('Obstacle ahead -> TURN_LEFT')
-                move_msg.twist.angular.z = self.angular_speed
-                self.publisher.publish(move_msg)
+                self._cmd(0.0, 0.0)
+                self.get_logger().info(
+                    f'Obstacle! Hit=({self.x:.2f},{self.y:.2f})  '
+                    f'd_goal={self.hit_dist:.2f}  → TURN_LEFT'
+                )
                 return
-            angle = self.get_angle_to_turn(
-                current_x, current_y, current_yaw,
-                self.target_x, self.target_y
-            )
-            if abs(angle) > 0.08:
-                move_msg.twist.angular.z = self.angular_speed if angle > 0 else -self.angular_speed
-            else:
-                move_msg.twist.linear.x = self.linear_speed
-            self.publisher.publish(move_msg)
+
+            # Move forward (tiny heading correction only)
+            self._cmd(self.LINEAR_SPEED, 0.0)
             return
 
+        # ── TURN_LEFT ─────────────────────────────────────────────────────────
+        # Rotate CCW until the obstacle is cleared AND the wall is on the right.
         if self.state == 'TURN_LEFT':
-            if self.obstacle_on_right():
-                self.state = 'FOLLOW_OBSTACLE'
-                self.hit_point_distance = goal_dist
-                self.get_logger().info('Obstacle on right -> FOLLOW_OBSTACLE')
-                move_msg.twist.linear.x = self.linear_speed
-                self.publisher.publish(move_msg)
-                return
-            move_msg.twist.angular.z = self.angular_speed
-            self.publisher.publish(move_msg)
-            return
-
-        if self.state == 'FOLLOW_OBSTACLE':
-            # Leave: back on m-line and closer to goal than at hit point
-            if self.is_on_m_line(current_x, current_y) and goal_dist < self.hit_point_distance:
-                self.state = 'MOVE_TO_TARGET'
-                self.get_logger().info('Back on m-line -> MOVE_TO_TARGET')
-                move_msg.twist.linear.x = self.linear_speed
-                self.publisher.publish(move_msg)
-                return
-            # Keep obstacle on right: adjust turn
-            min_right = min(
-                self.get_min_range_in_sector(-1.57 - 0.4, -1.57 + 0.4),
-                self.get_min_range_in_sector(-0.9, -0.35)
+            delta = math.atan2(
+                math.sin(self.yaw - self.prev_yaw),
+                math.cos(self.yaw - self.prev_yaw)
             )
-            if min_right < self.obstacle_threshold * 0.7:
-                move_msg.twist.linear.x = self.linear_speed * 0.5
-                move_msg.twist.angular.z = self.angular_speed * 0.5
-            elif min_right > self.obstacle_threshold * 1.2:
-                move_msg.twist.linear.x = self.linear_speed * 0.6
-                move_msg.twist.angular.z = -self.angular_speed * 0.4
-            else:
-                move_msg.twist.linear.x = self.linear_speed
-            self.publisher.publish(move_msg)
+            self.turned_deg += math.degrees(abs(delta))
+            self.prev_yaw = self.yaw
+
+            past_min = self.turned_deg >= self.MIN_TURN_DEG
+
+            if past_min and not self._obstacle_ahead() and self._wall_on_right():
+                self.wall_travel = 0.0
+                self.state = 'FOLLOW_WALL'
+                self._cmd(0.0, 0.0)
+                self.get_logger().info(
+                    f'Turned {self.turned_deg:.1f}°, wall on right  → FOLLOW_WALL'
+                )
+                return
+
+            if self.turned_deg >= 360.0:
+                self._cmd(0.0, 0.0)
+                self.state = 'STOP'
+                self.get_logger().warn('Full rotation, no exit found – STOP')
+                return
+
+            self._cmd(0.0, self.ANGULAR_SPEED)
             return
 
-        self.publisher.publish(move_msg)
+        # ── FOLLOW_WALL ───────────────────────────────────────────────────────
+        # Keep the wall on the RIGHT.  Leave when back on m-line AND closer to goal.
+        if self.state == 'FOLLOW_WALL':
+            self.wall_travel += step
+
+            # Goal reached while following?
+            if self._dist_goal() < self.ARRIVAL_DIST:
+                self._cmd(0.0, 0.0)
+                self.state = 'STOP'
+                self.get_logger().info('Goal reached during wall-follow!  STOP.')
+                return
+
+            # Leave condition: on m-line, past min travel, closer to goal
+            if (self.wall_travel >= self.MIN_WALL_TRAVEL
+                    and self._on_m_line()
+                    and self.hit_dist is not None
+                    and self._dist_goal() < self.hit_dist):
+                self.state = 'MOVE_TO_TARGET'
+                self._cmd(0.0, 0.0)
+                self.get_logger().info(
+                    f'Back on m-line  d={self._dist_goal():.2f}  → MOVE_TO_TARGET'
+                )
+                return
+
+            # Wall-follow control — keep wall on the RIGHT at WALL_DIST.
+            # Priority: front blocked > too close > wall gone > slightly far > straight
+            front = self._front()
+            right = self._right()
+            fr    = self._front_right()
+            d_wall = min(right, fr)   # closest reading on the right side
+
+            if front < self.OBSTACLE_DIST:
+                # Wall/corner ahead → stop and turn left in place
+                self._cmd(0.0, self.ANGULAR_SPEED)
+
+            elif d_wall < self.WALL_DIST * 0.6:
+                # Very close to wall → slow down and steer hard left
+                self._cmd(self.LINEAR_SPEED * 0.3, self.ANGULAR_SPEED * 0.8)
+
+            elif d_wall < self.WALL_DIST:
+                # Slightly close → gentle left
+                self._cmd(self.LINEAR_SPEED * 0.6, self.ANGULAR_SPEED * 0.3)
+
+            elif d_wall > self.WALL_DIST * 2.5:
+                # Wall completely gone (convex corner) → steer right to re-acquire
+                self._cmd(self.LINEAR_SPEED * 0.4, -self.ANGULAR_SPEED * 0.5)
+
+            elif d_wall > self.WALL_DIST * 1.4:
+                # Drifting away from wall → gentle right nudge
+                self._cmd(self.LINEAR_SPEED * 0.8, -self.ANGULAR_SPEED * 0.2)
+
+            else:
+                # Good distance band → go straight
+                self._cmd(self.LINEAR_SPEED, 0.0)
+            return
+
+        # fallback
+        self._cmd(0.0, 0.0)
 
 
 def main(args=None):
     rclpy.init(args=args)
-    node = MoveTurnKeepForward()
-
+    node = Bug2()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
-        node.get_logger().info('Interrupted by user. Stopping.')
+        pass
     finally:
-        stop_msg = TwistStamped()
-        stop_msg.header.stamp = Clock().now().to_msg()
-        stop_msg.header.frame_id = ''
-        node.publisher.publish(stop_msg)
+        try:
+            node._cmd(0.0, 0.0)
+        except Exception:
+            pass
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

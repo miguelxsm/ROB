@@ -1,0 +1,3 @@
+[console_scripts]
+bug2 = package_bug2.bug2:main
+

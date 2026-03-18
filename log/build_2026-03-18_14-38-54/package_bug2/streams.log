@@ -1,0 +1,24 @@
+[0.669s] Invoking command in '/home/miguel/Escritorio/ROB/package_bug2': PYTHONPATH=/home/miguel/Escritorio/ROB/build/package_bug2/prefix_override:/usr/lib/python3/dist-packages/colcon_core/task/python/colcon_distutils_commands:/home/miguel/Escritorio/ROB/install/package_bug2/lib/python3.10/site-packages:${PYTHONPATH} /usr/bin/python3 -W ignore:setup.py install is deprecated -W ignore:easy_install command is deprecated setup.py egg_info --egg-base ../build/package_bug2 build --build-base /home/miguel/Escritorio/ROB/build/package_bug2/build install --record /home/miguel/Escritorio/ROB/build/package_bug2/install.log --single-version-externally-managed install_data
+[0.922s] running egg_info
+[0.924s] writing ../build/package_bug2/package_bug2.egg-info/PKG-INFO
+[0.924s] writing dependency_links to ../build/package_bug2/package_bug2.egg-info/dependency_links.txt
+[0.924s] writing entry points to ../build/package_bug2/package_bug2.egg-info/entry_points.txt
+[0.924s] writing requirements to ../build/package_bug2/package_bug2.egg-info/requires.txt
+[0.924s] writing top-level names to ../build/package_bug2/package_bug2.egg-info/top_level.txt
+[0.926s] reading manifest file '../build/package_bug2/package_bug2.egg-info/SOURCES.txt'
+[0.927s] writing manifest file '../build/package_bug2/package_bug2.egg-info/SOURCES.txt'
+[0.927s] running build
+[0.927s] running build_py
+[0.927s] copying package_bug2/bug2.py -> /home/miguel/Escritorio/ROB/build/package_bug2/build/lib/package_bug2
+[0.927s] running install
+[0.927s] running install_lib
+[0.928s] copying /home/miguel/Escritorio/ROB/build/package_bug2/build/lib/package_bug2/bug2.py -> /home/miguel/Escritorio/ROB/install/package_bug2/lib/python3.10/site-packages/package_bug2
+[0.929s] byte-compiling /home/miguel/Escritorio/ROB/install/package_bug2/lib/python3.10/site-packages/package_bug2/bug2.py to bug2.cpython-310.pyc
+[0.931s] running install_data
+[0.931s] running install_egg_info
+[0.933s] removing '/home/miguel/Escritorio/ROB/install/package_bug2/lib/python3.10/site-packages/package_bug2-0.0.0-py3.10.egg-info' (and everything under it)
+[0.933s] Copying ../build/package_bug2/package_bug2.egg-info to /home/miguel/Escritorio/ROB/install/package_bug2/lib/python3.10/site-packages/package_bug2-0.0.0-py3.10.egg-info
+[0.934s] running install_scripts
+[0.951s] Installing bug2 script to /home/miguel/Escritorio/ROB/install/package_bug2/lib/package_bug2
+[0.952s] writing list of installed files to '/home/miguel/Escritorio/ROB/build/package_bug2/install.log'
+[0.978s] Invoked command in '/home/miguel/Escritorio/ROB/package_bug2' returned '0': PYTHONPATH=/home/miguel/Escritorio/ROB/build/package_bug2/prefix_override:/usr/lib/python3/dist-packages/colcon_core/task/python/colcon_distutils_commands:/home/miguel/Escritorio/ROB/install/package_bug2/lib/python3.10/site-packages:${PYTHONPATH} /usr/bin/python3 -W ignore:setup.py install is deprecated -W ignore:easy_install command is deprecated setup.py egg_info --egg-base ../build/package_bug2 build --build-base /home/miguel/Escritorio/ROB/build/package_bug2/build install --record /home/miguel/Escritorio/ROB/build/package_bug2/install.log --single-version-externally-managed install_data
